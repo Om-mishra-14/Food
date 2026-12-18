@@ -46,12 +46,18 @@ export default function DashboardScreen({ categories, activeCat, heroMeal, cookT
 
   useEffect(() => {
     if (!cookTitle) return;
-    const fd = new FormData();
-    fd.append("recipeName", cookTitle);
-    if (cookImg) fd.append("imageUrl", cookImg);
-    getOrGenerateRecipe(fd)
-      .then((r) => setServd(fromServd(r.recipe)))
-      .catch(() => setServdError(true));
+    let live = true;
+    getOrGenerateRecipe({ recipeName: cookTitle, imageUrl: cookImg || "" })
+      .then((res) => {
+        if (!live) return;
+        if (!res?.success || !res.recipe) {
+          setServdError(true);
+          return;
+        }
+        setServd(fromServd(res.recipe));
+      })
+      .catch(() => { if (live) setServdError(true); });
+    return () => { live = false; };
   }, [cookTitle, cookImg]);
 
   const r = useMemo(() => {

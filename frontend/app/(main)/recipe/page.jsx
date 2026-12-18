@@ -121,21 +121,30 @@ function CookMode({ title, serves: servesParam, img }) {
 
   // load
   useEffect(() => {
-    const fd = new FormData();
-    fd.append("recipeName", title);
-    if (img) fd.append("imageUrl", img);
-    getOrGenerateRecipe(fd)
+    let live = true;
+    getOrGenerateRecipe({ recipeName: title, imageUrl: img || "" })
       .then((res) => {
+        if (!live) return;
+        if (!res?.success || !res.recipe) {
+          setError(res?.error || "Failed to load recipe. Please try again.");
+          return;
+        }
         const rec = fromServd(res.recipe);
         setR(rec);
         if (!Object.keys(rec.subs).length && rec.ings.length)
-          suggestSubstitutions(rec.title, rec.ings.map((i) => i.name)).then((s) => {
-            const subs = {};
-            s.substitutions.forEach((x) => x?.original && x.alternatives?.length && (subs[x.original] = x.alternatives.slice(0, 3)));
-            setR((cur) => (cur ? { ...cur, subs } : cur));
-          });
+          suggestSubstitutions(rec.title, rec.ings.map((i) => i.name))
+            .then((s) => {
+              if (!live || !Array.isArray(s?.substitutions)) return;
+              const subs = {};
+              s.substitutions.forEach((x) => x?.original && x.alternatives?.length && (subs[x.original] = x.alternatives.slice(0, 3)));
+              setR((cur) => (cur ? { ...cur, subs } : cur));
+            })
+            .catch(() => {});
       })
-      .catch((e) => setError(e.message || "Failed to load recipe"));
+      .catch((e) => {
+        if (live) setError(e.message || "Failed to load recipe");
+      });
+    return () => { live = false; };
   }, [title, img]);
 
   const serves = servesSel || servesParam || r?.baseServes || 2;
@@ -318,7 +327,7 @@ function CookMode({ title, serves: servesParam, img }) {
     );
   if (!r) return <Preparing title={title} />;
 
-  const left = timerLeft ?? (cur.timer ? cur.timer * 60 : 0);
+  const left = timerLeft ?? (cur?.timer ? cur.timer * 60 : 0);
 
   // Ask first: confirm the dish and servings before step 1.
   if (!started) {

@@ -1,16 +1,42 @@
 "use server";
 
 import { checkUser } from "@/lib/checkUser";
-import { findDishPhoto } from "@/lib/strapi";
-import OpenAI from "openai";
+import { findDishPhoto, openai, parseJsonLoose } from "@/lib/strapi";
 
-const client = new OpenAI({
-  apiKey: process.env.OPENAI_API_KEY,
-});
 const STRAPI_URL =
   process.env.NEXT_PUBLIC_STRAPI_URL || "https://food-backend-e25g.onrender.com";
 const STRAPI_API_TOKEN = process.env.STRAPI_API_TOKEN;
 const UNSPLASH_ACCESS_KEY = process.env.UNSPLASH_ACCESS_KEY;
+
+function parseIntSafe(value, fallback = null) {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.round(value));
+  const m = String(value ?? "").match(/\d+(?:\.\d+)?/);
+  if (!m) return fallback;
+  const n = Math.round(parseFloat(m[0]));
+  return Number.isFinite(n) ? Math.max(0, n) : fallback;
+}
+
+function toStrapiBlocks(desc) {
+  if (Array.isArray(desc)) return desc;
+  const text = String(desc || "").trim();
+  if (!text) return [];
+  return [{ type: "paragraph", children: [{ type: "text", text }] }];
+}
+
+function recipeErrorMessage(error) {
+  const status = error?.status;
+  const code = error?.code || error?.error?.code;
+  if (code === "MISSING_OPENAI_API_KEY") {
+    return "Recipe generation isn't configured on the server (missing OPENAI_API_KEY).";
+  }
+  if (status === 401 || code === "invalid_api_key") {
+    return "Recipe AI API key is invalid or expired.";
+  }
+  if (status === 429 || code === "insufficient_quota" || code === "rate_limit_exceeded") {
+    return "Our AI chef is busy or out of quota. Please try again in a moment.";
+  }
+  return "Failed to generate recipe. Please try again.";
+}
 
 function storeRecipeImage(documentId, imageUrl) {
   fetch(`${STRAPI_URL}/api/recipes/${documentId}`, {
@@ -71,74 +97,84 @@ async function fetchRecipeImage(recipeName) {
 }
 
 // Get or generate recipe details
-export async function getOrGenerateRecipe(formData) {
+export async function getOrGenerateRecipe(input) {
   try {
     const user = await checkUser();
     if (!user) {
-      throw new Error("User not authenticated");
+      return {
+        success: false,
+        error: "Couldn't verify your account. Please sign in again or retry in a moment.",
+      };
     }
 
-    const recipeName = formData.get("recipeName");
+    const recipeName =
+      typeof input?.get === "function" ? input.get("recipeName") : input?.recipeName;
     // Optional photo to use instead of an Unsplash search (e.g. a TheMealDB thumbnail)
-    const imageOverride = formData.get("imageUrl") || "";
-    if (!recipeName) {
-      throw new Error("Recipe name is required");
+    const imageOverride =
+      (typeof input?.get === "function" ? input.get("imageUrl") : input?.imageUrl) || "";
+    if (!recipeName || !String(recipeName).trim()) {
+      return { success: false, error: "Recipe name is required." };
     }
 
     // Normalize the title (e.g., "apple cake" → "Apple Cake")
-    const normalizedTitle = normalizeTitle(recipeName);
+    const normalizedTitle = normalizeTitle(String(recipeName));
     console.log("🔍 Searching for recipe:", normalizedTitle);
 
     const isPro = user.subscriptionTier === "pro";
 
     // Step 1: Check if recipe already exists in DB (case-insensitive search)
-    const searchResponse = await fetch(
-      `${STRAPI_URL}/api/recipes?filters[title][$eqi]=${encodeURIComponent(
-        normalizedTitle,
-      )}&populate=*`,
-      {
-        headers: {
-          Authorization: `Bearer ${STRAPI_API_TOKEN}`,
+    let searchResponse = null;
+    try {
+      searchResponse = await fetch(
+        `${STRAPI_URL}/api/recipes?filters[title][$eqi]=${encodeURIComponent(
+          normalizedTitle,
+        )}&populate=*`,
+        {
+          headers: {
+            Authorization: `Bearer ${STRAPI_API_TOKEN}`,
+          },
+          cache: "no-store",
         },
-        cache: "no-store",
-      },
-    );
+      );
+    } catch (err) {
+      console.error("Strapi recipe lookup failed:", err?.message);
+    }
 
-    if (searchResponse.ok) {
+    if (searchResponse?.ok) {
       const searchData = await searchResponse.json();
 
       if (searchData.data && searchData.data.length > 0) {
         console.log("✅ Recipe found in database:", searchData.data[0].id);
 
-        // Check if user has saved this recipe
-        const savedRecipeResponse = await fetch(
-          `${STRAPI_URL}/api/saved-recipes?filters[user][id][$eq]=${user.id}&filters[recipe][id][$eq]=${searchData.data[0].id}`,
-          {
-            headers: {
-              Authorization: `Bearer ${STRAPI_API_TOKEN}`,
-            },
-            cache: "no-store",
-          },
-        );
-
         let isSaved = false;
-        if (savedRecipeResponse.ok) {
-          const savedData = await savedRecipeResponse.json();
-          isSaved = savedData.data && savedData.data.length > 0;
-        }
+        try {
+          const savedRecipeResponse = await fetch(
+            `${STRAPI_URL}/api/saved-recipes?filters[user][id][$eq]=${user.id}&filters[recipe][id][$eq]=${searchData.data[0].id}`,
+            {
+              headers: {
+                Authorization: `Bearer ${STRAPI_API_TOKEN}`,
+              },
+              cache: "no-store",
+            },
+          );
+          if (savedRecipeResponse.ok) {
+            const savedData = await savedRecipeResponse.json();
+            isSaved = savedData.data && savedData.data.length > 0;
+          }
+        } catch {}
 
         const found = searchData.data[0];
         // Older recipes were saved without a photo: find one and store it.
         if (!found.imageUrl) {
           found.imageUrl = imageOverride || (await findDishPhoto(found.title));
-          if (found.imageUrl) storeRecipeImage(found.documentId, found.imageUrl);
+          if (found.imageUrl && found.documentId) storeRecipeImage(found.documentId, found.imageUrl);
         }
 
         return {
           success: true,
           recipe: found,
           recipeId: found.id,
-          isSaved: isSaved,
+          isSaved,
           fromDatabase: true,
           isPro,
           message: "Recipe loaded from database",
@@ -227,27 +263,33 @@ Guidelines:
 - Keep total instructions under 12 steps
 `;
 
-    const response = await client.responses.create({
-      model: "gpt-4.1-mini",
-      input: prompt,
-    });
-
-    const text = response.output_text;
-    // Parse JSON response
     let recipeData;
     try {
-      const cleanText = text
-        .replace(/```json\n?/g, "")
-        .replace(/```\n?/g, "")
-        .trim();
-      recipeData = JSON.parse(cleanText);
-    } catch (parseError) {
-      console.error("Failed to parse Gemini response:", text);
-      throw new Error("Failed to generate recipe. Please try again.");
+      const response = await openai().responses.create({
+        model: "gpt-4.1-mini",
+        input: prompt,
+      });
+      recipeData = parseJsonLoose(response.output_text);
+    } catch (aiError) {
+      console.error("Failed to generate/parse recipe:", {
+        status: aiError?.status,
+        code: aiError?.code || aiError?.error?.code,
+        message: aiError?.message,
+      });
+      return { success: false, error: recipeErrorMessage(aiError) };
+    }
+
+    if (!recipeData || typeof recipeData !== "object") {
+      return { success: false, error: "Failed to generate recipe. Please try again." };
     }
 
     // FORCE the title to be our normalized version
     recipeData.title = normalizedTitle;
+    recipeData.ingredients = Array.isArray(recipeData.ingredients) ? recipeData.ingredients : [];
+    recipeData.instructions = Array.isArray(recipeData.instructions) ? recipeData.instructions : [];
+    recipeData.prepTime = parseIntSafe(recipeData.prepTime, 15);
+    recipeData.cookTime = parseIntSafe(recipeData.cookTime, 20);
+    recipeData.servings = parseIntSafe(recipeData.servings, 2) || 2;
 
     // Validate and sanitize category
     const validCategories = [
@@ -263,7 +305,7 @@ Guidelines:
       ? recipeData.category.toLowerCase()
       : "dinner";
 
-    // Validate and sanitize cuisine
+    // Validate and sanitize cuisine (match Strapi enum, including "middle - eastern")
     const validCuisines = [
       "italian",
       "chinese",
@@ -288,32 +330,32 @@ Guidelines:
       "portuguese",
       "other",
     ];
-    const cuisine = validCuisines.includes(recipeData.cuisine?.toLowerCase())
-      ? recipeData.cuisine.toLowerCase()
-      : "other";
+    const rawCuisine = recipeData.cuisine?.toLowerCase().trim();
+    const cuisine = validCuisines.includes(rawCuisine) ? rawCuisine : "other";
+    const strapiCuisine = cuisine === "middle-eastern" ? "middle - eastern" : cuisine;
 
     // Step 3: Fetch image from Unsplash
     console.log("🖼️ Fetching image from Unsplash...");
     const imageUrl =
       imageOverride || (await fetchRecipeImage(normalizedTitle)) || (await findDishPhoto(normalizedTitle));
 
-    // Step 4: Save generated recipe to database
+    // Step 4: Save generated recipe to database (non-fatal if Strapi rejects or is waking up)
     const strapiRecipeData = {
       data: {
         title: normalizedTitle,
-        description: recipeData.description,
-        cuisine,
+        description: toStrapiBlocks(recipeData.description),
+        cuisine: strapiCuisine,
         category,
         ingredients: recipeData.ingredients,
         instructions: recipeData.instructions,
-        prepTime: Number(recipeData.prepTime),
-        cookTime: Number(recipeData.cookTime),
-        servings: Number(recipeData.servings),
-        nutrition: recipeData.nutrition,
-        tips: recipeData.tips,
-        substitution: recipeData.substitutions,
+        prepTime: recipeData.prepTime,
+        cookTime: recipeData.cookTime,
+        servings: recipeData.servings,
+        nutrition: recipeData.nutrition || null,
+        tips: Array.isArray(recipeData.tips) ? recipeData.tips : [],
+        substitution: Array.isArray(recipeData.substitutions) ? recipeData.substitutions : [],
         dietTags: recipeData.dietTags || null,
-        leftoverIdea: recipeData.leftoverIdea || null,
+        leftoverIdea: recipeData.leftoverIdea ? String(recipeData.leftoverIdea) : null,
         imageUrl: imageUrl || "",
         isPublic: true,
         users_permissions_user: user.id,
@@ -325,26 +367,28 @@ Guidelines:
       normalizedTitle,
     );
 
-    const createRecipeResponse = await fetch(`${STRAPI_URL}/api/recipes`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${STRAPI_API_TOKEN}`,
-      },
-      body: JSON.stringify(strapiRecipeData),
-    });
+    let recipeId = null;
+    try {
+      const createRecipeResponse = await fetch(`${STRAPI_URL}/api/recipes`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${STRAPI_API_TOKEN}`,
+        },
+        body: JSON.stringify(strapiRecipeData),
+      });
 
-    if (!createRecipeResponse.ok) {
-      console.log("Status:", createRecipeResponse.status);
-
-      const error = await createRecipeResponse.json();
-      console.log("Strapi Error:", JSON.stringify(error, null, 2));
-
-      throw new Error(error.error?.message || "Failed to save recipe");
+      if (!createRecipeResponse.ok) {
+        const errorText = await createRecipeResponse.text();
+        console.error("Strapi POST /api/recipes failed:", createRecipeResponse.status, errorText);
+      } else {
+        const createdRecipe = await createRecipeResponse.json();
+        recipeId = createdRecipe?.data?.id ?? null;
+        console.log("✅ Recipe saved to database:", recipeId);
+      }
+    } catch (saveError) {
+      console.error("Strapi save error (returning generated recipe anyway):", saveError?.message);
     }
-
-    const createdRecipe = await createRecipeResponse.json();
-    console.log("✅ Recipe saved to database:", createdRecipe.data.id);
 
     return {
       success: true,
@@ -355,16 +399,18 @@ Guidelines:
         cuisine,
         imageUrl: imageUrl || "",
       },
-      recipeId: createdRecipe.data.id,
+      recipeId,
       isSaved: false,
       fromDatabase: false,
       recommendationsLimit: isPro ? "unlimited" : 5,
       isPro,
-      message: "Recipe generated and saved successfully!",
+      message: recipeId
+        ? "Recipe generated and saved successfully!"
+        : "Recipe generated successfully!",
     };
   } catch (error) {
     console.error("❌ Error in getOrGenerateRecipe:", error);
-    throw new Error(error.message || "Failed to load recipe");
+    return { success: false, error: recipeErrorMessage(error) };
   }
 }
 
@@ -568,7 +614,7 @@ Rules:
 - Make recipes realistic and delicious
 `;
 
-    const response = await client.responses.create({
+    const response = await openai().responses.create({
       model: "gpt-4.1-mini",
       input: prompt,
     });
@@ -577,13 +623,9 @@ Rules:
 
     let recipeSuggestions;
     try {
-      const cleanText = text
-        .replace(/```json\n?/g, "")
-        .replace(/```\n?/g, "")
-        .trim();
-      recipeSuggestions = JSON.parse(cleanText);
+      recipeSuggestions = parseJsonLoose(text);
     } catch (parseError) {
-      console.error("Failed to parse Gemini response:", text);
+      console.error("Failed to parse recipe suggestions:", text, parseError?.message);
       throw new Error(
         "Failed to generate recipe suggestions. Please try again.",
       );
@@ -657,10 +699,10 @@ export async function getSavedRecipes() {
 // Save a recipe by title, generating it first if Servd doesn't have it yet
 // (used when saving a TheMealDB dish from the dashboard or Explore).
 export async function saveRecipeByTitle(title, imageUrl) {
-  const formData = new FormData();
-  formData.append("recipeName", title);
-  if (imageUrl) formData.append("imageUrl", imageUrl);
-  const result = await getOrGenerateRecipe(formData);
+  const result = await getOrGenerateRecipe({ recipeName: title, imageUrl });
+  if (!result?.success || !result.recipeId) {
+    throw new Error(result?.error || "Couldn't save this recipe right now.");
+  }
   const save = new FormData();
   save.append("recipeId", result.recipeId);
   await saveRecipeToCollection(save);
