@@ -35,8 +35,8 @@ function loadImage(src) {
   });
 }
 
-// Shrink a photo so it uploads fast and fits comfortably under the server action body limit.
-async function toJpeg(src, max = 1280) {
+// Shrink a photo into a compact JPEG data URL so it uploads reliably without multipart quirks.
+async function toJpegDataUrl(src, max = 1024) {
   const img = await loadImage(src);
   if (!img.naturalWidth || !img.naturalHeight) {
     throw new Error("Couldn't read that photo. Try a JPG, PNG, or WebP image.");
@@ -49,12 +49,14 @@ async function toJpeg(src, max = 1280) {
   if (!ctx) throw new Error("Your browser couldn't process that photo. Please try again.");
   ctx.drawImage(img, 0, 0, c.width, c.height);
 
-  let blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.82));
-  if (blob && blob.size > 900 * 1024) {
-    blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.65));
+  let dataUrl = c.toDataURL("image/jpeg", 0.8);
+  if (dataUrl.length > 950 * 1024) {
+    dataUrl = c.toDataURL("image/jpeg", 0.62);
   }
-  if (!blob) throw new Error("Couldn't convert that photo. Try a JPG, PNG, or WebP image.");
-  return new File([blob], "pantry.jpg", { type: "image/jpeg" });
+  if (!dataUrl || !dataUrl.startsWith("data:image/")) {
+    throw new Error("Couldn't convert that photo. Try a JPG, PNG, or WebP image.");
+  }
+  return dataUrl;
 }
 
 export default function PantryPage() {
@@ -121,12 +123,15 @@ export default function PantryPage() {
     const id = ++scanIdRef.current;
     setScan("scanning");
     try {
-      const file = await toJpeg(src || photo || SAMPLE);
+      const imageDataUrl = await toJpegDataUrl(src || photo || SAMPLE);
       if (id !== scanIdRef.current) return;
-      const fd = new FormData();
-      fd.append("image", file);
-      const res = await scanPantryImage(fd);
+      const res = await scanPantryImage({ imageDataUrl });
       if (id !== scanIdRef.current) return;
+      if (!res?.success || !Array.isArray(res.ingredients) || res.ingredients.length === 0) {
+        toast.error(res?.error || "No ingredients detected in the image. Please try a cleaner photo.");
+        setScan("idle");
+        return;
+      }
       setDetected(res.ingredients);
       setScan("done");
     } catch (e) {

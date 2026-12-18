@@ -56,17 +56,80 @@ async function createItems(user, items) {
   return created;
 }
 
-export async function scanPantryImage(formData) {
-  const user = await requireUser();
-  const isPro = user.subscriptionTier === "pro";
-  const imagefile = formData.get("image");
-  if (!imagefile || typeof imagefile.arrayBuffer !== "function") {
-    throw new Error("No image provided");
+function scanErrorMessage(error) {
+  const status = error?.status;
+  const code = error?.code || error?.error?.code;
+  if (code === "MISSING_OPENAI_API_KEY") {
+    return "Photo scanning isn't configured on the server (missing OPENAI_API_KEY).";
+  }
+  if (status === 401 || code === "invalid_api_key") {
+    return "Photo scanning API key is invalid or expired.";
+  }
+  if (status === 429 || code === "insufficient_quota" || code === "rate_limit_exceeded") {
+    return "AI scanner is busy or out of quota. Please try again in a moment.";
+  }
+  if (status === 400) {
+    return "That photo couldn't be read by the scanner. Try a clearer JPG, PNG, or WebP image.";
+  }
+  return "Failed to read ingredients from that photo. Please try again.";
+}
+
+async function extractImageDataUrl(input) {
+  // Support plain { imageDataUrl } payloads (avoids multipart File quirks in Server Actions)
+  if (input && typeof input === "object" && typeof input.imageDataUrl === "string") {
+    const url = input.imageDataUrl.trim();
+    if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(url)) {
+      return url;
+    }
+    return null;
+  }
+  // Backwards compatibility for FormData callers
+  if (input && typeof input.get === "function") {
+    const imagefile = input.get("image");
+    if (imagefile && typeof imagefile.arrayBuffer === "function") {
+      const bytes = await imagefile.arrayBuffer();
+      if (!bytes.byteLength) return null;
+      const base64Image = Buffer.from(bytes).toString("base64");
+      const mime = imagefile.type && imagefile.type.startsWith("image/") ? imagefile.type : "image/jpeg";
+      return `data:${mime};base64,${base64Image}`;
+    }
+  }
+  return null;
+}
+
+export async function scanPantryImage(input) {
+  let user;
+  try {
+    user = await checkUser();
+  } catch (error) {
+    console.error("scanPantryImage auth error:", error);
+    return {
+      success: false,
+      error: "Couldn't verify your account right now. Please try again in a moment.",
+    };
+  }
+  if (!user) {
+    return {
+      success: false,
+      error: "Couldn't verify your account. Please sign in again or retry in a moment.",
+    };
   }
 
-  const bytes = await imagefile.arrayBuffer();
-  const base64Image = Buffer.from(bytes).toString("base64");
-  const mime = imagefile.type || "image/jpeg";
+  const isPro = user.subscriptionTier === "pro";
+
+  let imageDataUrl;
+  try {
+    imageDataUrl = await extractImageDataUrl(input);
+  } catch (error) {
+    console.error("scanPantryImage failed to read image input:", error);
+    return { success: false, error: "Couldn't read that photo. Please try another image." };
+  }
+  if (!imageDataUrl) {
+    return { success: false, error: "No valid image was provided. Please choose a JPG, PNG, or WebP photo." };
+  }
+  if (imageDataUrl.length > 4 * 1024 * 1024) {
+    return { success: false, error: "That photo is too large. Please try a smaller image." };
+  }
 
   const prompt = `
 You are a professional chef and ingredient recognition expert. Analyze this image of a pantry/fridge and identify all visible food ingredients.
@@ -94,40 +157,84 @@ Rules:
 - Common pantry staples are acceptable (salt, pepper, oil)
 `;
 
-  let ingredients;
-  try {
-    ingredients = await askJson("gpt-4.1-nano", [
-      {
-        role: "user",
-        content: [
-          { type: "input_text", text: prompt },
-          { type: "input_image", image_url: `data:${mime};base64,${base64Image}` },
-        ],
-      },
-    ]);
-  } catch (error) {
-    console.error("Failed to scan pantry image:", error);
-    throw new Error("Failed to read ingredients from that photo. Please try again");
+  const messages = [
+    {
+      role: "user",
+      content: [
+        { type: "input_text", text: prompt },
+        { type: "input_image", image_url: imageDataUrl, detail: "auto" },
+      ],
+    },
+  ];
+
+  let parsed = null;
+  let lastError = null;
+  for (const model of ["gpt-4.1-nano", "gpt-4.1-mini"]) {
+    try {
+      parsed = await askJson(model, messages);
+      lastError = null;
+      break;
+    } catch (error) {
+      lastError = error;
+      console.error(`Failed to scan pantry image with ${model}:`, {
+        status: error?.status,
+        code: error?.code || error?.error?.code,
+        message: error?.message,
+      });
+      // Don't retry config/auth/quota errors against a second model.
+      if (
+        error?.code === "MISSING_OPENAI_API_KEY" ||
+        error?.status === 401 ||
+        error?.status === 429 ||
+        error?.code === "insufficient_quota"
+      ) {
+        break;
+      }
+    }
   }
 
-  if (!Array.isArray(ingredients) || ingredients.length === 0) {
-    throw new Error("No ingredients detected in the image. Please try a cleaner photo.");
+  if (lastError) {
+    return { success: false, error: scanErrorMessage(lastError) };
+  }
+
+  const rawList = Array.isArray(parsed)
+    ? parsed
+    : Array.isArray(parsed?.ingredients)
+      ? parsed.ingredients
+      : Array.isArray(parsed?.items)
+        ? parsed.items
+        : [];
+
+  if (rawList.length === 0) {
+    return {
+      success: false,
+      error: "No ingredients detected in the image. Please try a cleaner photo.",
+    };
   }
 
   const num = (v) => (v === null || v === undefined || v === "" ? NaN : Number(v));
+  const ingredients = rawList
+    .slice(0, 20)
+    .map((i) => ({
+      name: String(i?.name || "").trim(),
+      quantity: String(i?.quantity || "").trim(),
+      confidence: Math.round(Math.min(1, Math.max(0, Number(i?.confidence) || 0.8)) * 100),
+      shelfLifeDays: Number(i?.shelfLifeDays) || null,
+      x: Number.isFinite(num(i?.x)) ? Math.min(80, Math.max(2, num(i.x))) : null,
+      y: Number.isFinite(num(i?.y)) ? Math.min(88, Math.max(4, num(i.y))) : null,
+    }))
+    .filter((i) => i.name);
+
+  if (ingredients.length === 0) {
+    return {
+      success: false,
+      error: "No ingredients detected in the image. Please try a cleaner photo.",
+    };
+  }
+
   return {
     success: true,
-    ingredients: ingredients
-      .slice(0, 20)
-      .map((i) => ({
-        name: String(i.name || "").trim(),
-        quantity: String(i.quantity || "").trim(),
-        confidence: Math.round(Math.min(1, Math.max(0, Number(i.confidence) || 0.8)) * 100),
-        shelfLifeDays: Number(i.shelfLifeDays) || null,
-        x: Number.isFinite(num(i.x)) ? Math.min(80, Math.max(2, num(i.x))) : null,
-        y: Number.isFinite(num(i.y)) ? Math.min(88, Math.max(4, num(i.y))) : null,
-      }))
-      .filter((i) => i.name),
+    ingredients,
     scansLimit: isPro ? "Unlimited" : 10,
   };
 }

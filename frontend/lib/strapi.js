@@ -35,16 +35,63 @@ export async function ownedDoc(collection, documentId, userId, ownerField = "own
 
 let _openai = null;
 export function openai() {
-  if (!_openai) _openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  const apiKey = process.env.OPENAI_API_KEY;
+  if (!apiKey) {
+    const err = new Error("OPENAI_API_KEY is not configured");
+    err.code = "MISSING_OPENAI_API_KEY";
+    throw err;
+  }
+  if (!_openai) _openai = new OpenAI({ apiKey });
   return _openai;
 }
 
-// Ask the model for JSON and parse it, tolerating ```json fences.
+// Parse JSON even if the model wraps it in markdown fences or extra prose.
+export function parseJsonLoose(text) {
+  const clean = String(text || "")
+    .replace(/```json\s*/gi, "")
+    .replace(/```\s*/g, "")
+    .trim();
+  if (!clean) throw new Error("Empty response from AI model");
+  try {
+    return JSON.parse(clean);
+  } catch {}
+
+  const firstObj = clean.indexOf("{");
+  const firstArr = clean.indexOf("[");
+  const starts = [firstObj, firstArr].filter((i) => i !== -1).sort((a, b) => a - b);
+  for (const start of starts) {
+    const open = clean[start];
+    const close = open === "[" ? "]" : "}";
+    const end = clean.lastIndexOf(close);
+    if (end > start) {
+      try {
+        return JSON.parse(clean.slice(start, end + 1));
+      } catch {}
+    }
+  }
+  throw new Error("Could not parse JSON from AI response");
+}
+
+function extractOutputText(response) {
+  if (typeof response?.output_text === "string" && response.output_text.trim()) {
+    return response.output_text;
+  }
+  const chunks = [];
+  for (const item of response?.output || []) {
+    for (const part of item?.content || []) {
+      if (part?.type === "output_text" && typeof part.text === "string") {
+        chunks.push(part.text);
+      }
+    }
+  }
+  return chunks.join("\n").trim();
+}
+
+// Ask the model for JSON and parse it, tolerating ```json fences and prose.
 export async function askJson(model, input) {
   const response = await openai().responses.create({ model, input });
-  const text = response.output_text || "";
-  const clean = text.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
-  return JSON.parse(clean);
+  const text = extractOutputText(response);
+  return parseJsonLoose(text);
 }
 
 export function addDays(days, from = new Date()) {
