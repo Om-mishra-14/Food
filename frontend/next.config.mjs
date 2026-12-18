@@ -2,6 +2,9 @@
 const nextConfig = {
   experimental: {
     serverComponentsHmrCache: false, // defaults to true
+    serverActions: {
+      bodySizeLimit: "5mb",
+    },
   },
   // The service worker must always be re-checked so updates roll out.
   async headers() {

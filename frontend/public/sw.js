@@ -30,6 +30,7 @@ self.addEventListener("fetch", (event) => {
   const req = event.request;
   if (req.method !== "GET") return; // server actions, uploads
   const url = new URL(req.url);
+  if (!url.protocol.startsWith("http")) return; // blob:, data:, etc.
 
   // Never touch auth, payments or API traffic.
   if (/clerk|razorpay|api\.unsplash\.com|openai/i.test(url.hostname) || url.pathname.startsWith("/api/")) return;

@@ -12,26 +12,55 @@ import { cookHref } from "@/lib/servd/recipe";
 import { anim, motionOff, SPRING, stagger, UP } from "@/lib/servd/motion";
 
 const SAMPLE = "/pantry-sample.webp";
+const IMAGE_EXT = /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif|tiff?)$/i;
+const HIDDEN_INPUT = { position: "absolute", width: 1, height: 1, padding: 0, margin: -1, overflow: "hidden", clip: "rect(0, 0, 0, 0)", whiteSpace: "nowrap", border: 0 };
 
-// Shrink a photo so it fits comfortably under the server action body limit.
+function isImageFile(file) {
+  if (!file) return false;
+  if (file.type && file.type.startsWith("image/")) return true;
+  if ((!file.type || file.type === "application/octet-stream") && IMAGE_EXT.test(file.name || "")) return true;
+  return false;
+}
+
+// Load an image element cleanly without setting crossOrigin on blob:/data:/same-origin URLs.
+function loadImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    if (/^https?:\/\//i.test(src) && !src.startsWith(window.location.origin)) {
+      img.crossOrigin = "anonymous";
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error("Couldn't read that photo. Try a JPG, PNG, or WebP image."));
+    img.src = src;
+  });
+}
+
+// Shrink a photo so it uploads fast and fits comfortably under the server action body limit.
 async function toJpeg(src, max = 1280) {
-  const img = new Image();
-  img.crossOrigin = "anonymous";
-  img.src = src;
-  await img.decode();
+  const img = await loadImage(src);
+  if (!img.naturalWidth || !img.naturalHeight) {
+    throw new Error("Couldn't read that photo. Try a JPG, PNG, or WebP image.");
+  }
   const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
   const c = document.createElement("canvas");
-  c.width = Math.round(img.naturalWidth * k);
-  c.height = Math.round(img.naturalHeight * k);
-  c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
-  const blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.85));
+  c.width = Math.max(1, Math.round(img.naturalWidth * k));
+  c.height = Math.max(1, Math.round(img.naturalHeight * k));
+  const ctx = c.getContext("2d");
+  if (!ctx) throw new Error("Your browser couldn't process that photo. Please try again.");
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+
+  let blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.82));
+  if (blob && blob.size > 900 * 1024) {
+    blob = await new Promise((res) => c.toBlob(res, "image/jpeg", 0.65));
+  }
+  if (!blob) throw new Error("Couldn't convert that photo. Try a JPG, PNG, or WebP image.");
   return new File([blob], "pantry.jpg", { type: "image/jpeg" });
 }
 
 export default function PantryPage() {
   const k = useKitchen();
-  const rootRef = useRef(null), videoRef = useRef(null), camInputRef = useRef(null), photoRef = useRef(null), flashRef = useRef(null), lineRef = useRef(null);
-  const streamRef = useRef(null), objUrlRef = useRef(null);
+  const rootRef = useRef(null), videoRef = useRef(null), fileInputRef = useRef(null), camInputRef = useRef(null), photoRef = useRef(null), flashRef = useRef(null), lineRef = useRef(null);
+  const streamRef = useRef(null), objUrlRef = useRef(null), scanTimerRef = useRef(null), scanIdRef = useRef(0);
   const [photo, setPhoto] = useState(null);
   const [cameraOn, setCameraOn] = useState(false);
   const [camError, setCamError] = useState("");
@@ -49,8 +78,30 @@ export default function PantryPage() {
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
+
+  // Attach the live camera stream once the <video> element is actually mounted.
+  useEffect(() => {
+    if (!cameraOn || !videoRef.current || !streamRef.current) return;
+    const v = videoRef.current;
+    v.srcObject = streamRef.current;
+    v.play?.().catch(() => {});
+  }, [cameraOn]);
+
+  // Revoke replaced or unmounted blob URLs only after React swaps away from them.
+  useEffect(() => {
+    const prev = objUrlRef.current;
+    if (photo && photo.startsWith("blob:")) {
+      objUrlRef.current = photo;
+    } else if (!photo) {
+      objUrlRef.current = null;
+    }
+    if (prev && prev !== photo) URL.revokeObjectURL(prev);
+  }, [photo]);
+
   useEffect(() => () => {
+    clearTimeout(scanTimerRef.current);
     stopCamera();
     if (objUrlRef.current) URL.revokeObjectURL(objUrlRef.current);
   }, [stopCamera]);
@@ -67,25 +118,28 @@ export default function PantryPage() {
   }, [scan]);
 
   const runScan = async (src) => {
-    if (scan === "scanning") return;
+    const id = ++scanIdRef.current;
     setScan("scanning");
     try {
       const file = await toJpeg(src || photo || SAMPLE);
+      if (id !== scanIdRef.current) return;
       const fd = new FormData();
       fd.append("image", file);
       const res = await scanPantryImage(fd);
+      if (id !== scanIdRef.current) return;
       setDetected(res.ingredients);
       setScan("done");
     } catch (e) {
+      if (id !== scanIdRef.current) return;
       toast.error(e.message || "Scan failed. Try a clearer photo.");
       setScan("idle");
     }
   };
 
   const takePhoto = (url) => {
+    clearTimeout(scanTimerRef.current);
+    scanIdRef.current += 1; // cancel any in-flight scan result from a previous photo
     stopCamera();
-    if (objUrlRef.current && objUrlRef.current !== url) URL.revokeObjectURL(objUrlRef.current);
-    if (url.startsWith("blob:")) objUrlRef.current = url;
     setPhoto(url);
     setCameraOn(false);
     setDragging(false);
@@ -93,35 +147,59 @@ export default function PantryPage() {
     setScan("idle");
     setDetected([]);
     requestAnimationFrame(() => anim(photoRef.current, [{ opacity: 0, transform: "scale(1.08)" }, { opacity: 1, transform: "none" }], { duration: 700 }));
-    setTimeout(() => runScan(url), 350);
+    scanTimerRef.current = setTimeout(() => runScan(url), 350);
   };
+
+  const handleSelectedFile = (file) => {
+    if (!file) return;
+    if (!isImageFile(file)) {
+      toast.error("Please choose an image file (JPG, PNG, or WebP).");
+      return;
+    }
+    takePhoto(URL.createObjectURL(file));
+  };
+
   const onFile = (e) => {
-    const f = e.target.files?.[0];
-    e.target.value = "";
-    if (f && f.type.startsWith("image/")) takePhoto(URL.createObjectURL(f));
+    const input = e.target;
+    const f = input.files?.[0];
+    handleSelectedFile(f);
+    input.value = "";
   };
+
   const openCamera = async () => {
     if (cameraOn) return;
-    if (!navigator.mediaDevices?.getUserMedia) return camInputRef.current?.click();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCamError("Live camera isn't available here — choose a photo instead");
+      camInputRef.current?.click();
+      return;
+    }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+      } catch (err) {
+        if (err?.name === "OverconstrainedError" || err?.name === "NotFoundError") {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        } else {
+          throw err;
+        }
+      }
       streamRef.current = stream;
       setCameraOn(true);
       setCamError("");
       setScan("idle");
-      requestAnimationFrame(() => {
-        const v = videoRef.current;
-        if (v) { v.srcObject = stream; v.play?.().catch(() => {}); }
-      });
     } catch {
-      setCamError("Camera blocked here — choose a photo instead");
-      camInputRef.current?.click();
+      setCamError("Camera blocked — allow access or tap Upload photo");
+      toast.error("Couldn't open the camera. Tap Upload photo instead.");
     }
   };
   const closeCamera = () => { stopCamera(); setCameraOn(false); };
   const capture = () => {
     const v = videoRef.current;
-    if (!v?.videoWidth) return;
+    if (!v?.videoWidth || !v?.videoHeight) {
+      toast.error("Camera is still starting up — try again in a second.");
+      return;
+    }
     const c = document.createElement("canvas");
     c.width = v.videoWidth;
     c.height = v.videoHeight;
@@ -164,13 +242,15 @@ export default function PantryPage() {
       <div style={{ display: "flex", flexWrap: "wrap", gap: 28, alignItems: "flex-start" }}>
         <div data-fade="1" style={{ flex: "1 1 400px", minWidth: 0, display: "flex", flexDirection: "column", gap: 12 }}>
           <div
+            onDragEnter={(e) => { e.preventDefault(); if (!cameraOn) setDragging(true); }}
             onDragOver={(e) => { e.preventDefault(); if (!dragging && !cameraOn) setDragging(true); }}
             onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
             onDrop={(e) => {
               e.preventDefault();
+              setDragging(false);
               const f = e.dataTransfer?.files?.[0];
-              if (f && f.type.startsWith("image/")) takePhoto(URL.createObjectURL(f));
-              else setDragging(false);
+              if (f) handleSelectedFile(f);
+              else toast.error("Save the photo first, then drop the image file here.");
             }}
             style={{ position: "relative", aspectRatio: "4/3", borderRadius: 26, overflow: "hidden", background: "#121212" }}
           >
@@ -211,14 +291,14 @@ export default function PantryPage() {
               ))}
           </div>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-            <label className="sv-btn-ghost" style={{ height: 48, padding: "0 20px", fontSize: 16, gap: 9, cursor: "pointer" }}>
-              <input type="file" accept="image/*" onChange={onFile} style={{ display: "none" }} />
+            <button type="button" onClick={() => fileInputRef.current?.click()} className="sv-btn-ghost" style={{ height: 48, padding: "0 20px", fontSize: 16, gap: 9 }}>
               <IconUpload />Upload photo
-            </label>
-            <button onClick={openCamera} className="sv-btn-ghost" style={{ height: 48, padding: "0 20px", fontSize: 16, gap: 9, borderColor: cameraOn ? "#121212" : undefined, background: cameraOn ? "#121212" : undefined, color: cameraOn ? "#fff" : undefined }}>
+            </button>
+            <input ref={fileInputRef} type="file" accept="image/*" onChange={onFile} style={HIDDEN_INPUT} />
+            <button type="button" onClick={openCamera} className="sv-btn-ghost" style={{ height: 48, padding: "0 20px", fontSize: 16, gap: 9, borderColor: cameraOn ? "#121212" : undefined, background: cameraOn ? "#121212" : undefined, color: cameraOn ? "#fff" : undefined }}>
               <IconCamera />Use camera
             </button>
-            <input ref={camInputRef} type="file" accept="image/*" capture="environment" onChange={onFile} style={{ display: "none" }} />
+            <input ref={camInputRef} type="file" accept="image/*" capture="environment" onChange={onFile} style={HIDDEN_INPUT} />
             <div style={{ fontSize: 14, fontWeight: 600, color: camError ? "#E11D24" : "#6A6A72" }}>{hint}</div>
           </div>
         </div>
